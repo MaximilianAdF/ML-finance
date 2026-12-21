@@ -149,11 +149,76 @@ def buildQuery(company_keywords):
     return " OR ".join(company_keywords)
 
 
+def searchChunks(keywords):
+    """Keep the date on every search and split only between complete terms."""
+    prefix = f"since:{QUERY_DATE} "
+    chunk = []
+    for term in keywords:
+        if len(prefix + term) > 500:
+            raise ValueError("Single search term is too long")
+        if chunk and len(prefix + buildQuery(chunk + [term])) > 500:
+            yield prefix + buildQuery(chunk)
+            chunk = []
+        chunk.append(term)
+    if chunk:
+        yield prefix + buildQuery(chunk)
+
+
+def collectStockTweets(ticker, keywords, key):
+    # Each query gets a first page before any query gets a second page.
+    pending = [(query, "") for query in searchChunks(keywords)]
+    seen = set()
+    cursors = set()
+    for _ in range(15):
+        if not pending:
+            break
+        query, cursor = pending.pop(0)
+        response = requests.get(
+            "https://api.blipbird.com/twitter/tweet/advanced_search",
+            headers={"X-API-Key": key},
+            params={"query": query, "queryType": "Top", "cursor": cursor},
+            timeout=30,
+            allow_redirects=False,
+        )
+        if response.status_code != 200:
+            raise RuntimeError(f"{ticker} search failed (HTTP {response.status_code})")
+        data = response.json()
+        if not isinstance(data, dict) or not isinstance(data.get("tweets"), list) or data.get("status") == "error":
+            raise ValueError(f"Invalid search response for {ticker}")
+
+        fresh = []
+        for tweet in data["tweets"]:
+            if not tweet.get("id"):
+                raise ValueError(f"Missing tweet ID for {ticker}")
+            if tweet["id"] not in seen:
+                seen.add(tweet["id"])
+                fresh.append(tweet)
+        if fresh:
+            postToBigQuery(filterTweets(fresh, ticker))
+
+        following = data.get("next_cursor")
+        if data.get("has_next_page") is True and isinstance(following, str) and following.strip():
+            if (query, following) not in cursors:
+                cursors.add((query, following))
+                pending.append((query, following))
+
+
 def automateBiDaily():
     """
     Automate the process of fetching tweets and posting to BigQuery every two hours
     :return: None
     """
+    provider = os.getenv("X_SEARCH_PROVIDER", "twitterapi")
+    if provider == "blipbird":
+        key = os.getenv("BLIPBIRD_API_KEY", "").strip()
+        if not key:
+            raise ValueError("Set BLIPBIRD_API_KEY for Blipbird search")
+        for ticker, keywords in QUERIES.items():
+            collectStockTweets(ticker, keywords, key)
+        return
+    if provider != "twitterapi":
+        raise ValueError("Unknown X_SEARCH_PROVIDER")
+
     for ticker, keywords in QUERIES.items():
         query = f"since:{QUERY_DATE} {buildQuery(keywords)}"
 
